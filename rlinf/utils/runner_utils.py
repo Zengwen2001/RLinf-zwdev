@@ -17,7 +17,9 @@ import re
 import shutil
 import tempfile
 from collections.abc import Iterable
-from typing import Any, Optional, Union
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any, Optional, Protocol, Union, runtime_checkable
 
 from rlinf.utils.logging import get_logger
 
@@ -209,3 +211,64 @@ class EarlyStopController:
             return True, best_val_acc_improved
 
         return False, best_val_acc_improved
+
+
+class StepAction(str, Enum):
+    """Control action returned by a ``RunnerStepHook`` after a training step."""
+
+    CONTINUE = "continue"
+    REPEAT_STEP = "repeat_step"
+    STOP = "stop"
+
+
+@dataclass
+class StepContext:
+    """Per-step state passed between a runner loop and its step hook."""
+
+    runner: Any
+    global_step: int
+    batch: Any = None
+    metrics: Optional[dict[str, float]] = None
+    step_time_s: float = 0.0
+    supports_repeat: bool = True
+
+
+@runtime_checkable
+class RunnerStepHook(Protocol):
+    """Hook invoked at runner step boundaries for pausing or repeating steps."""
+
+    def before_step(self, ctx: StepContext) -> None: ...
+
+    def after_step(self, ctx: StepContext) -> StepAction: ...
+
+
+_RUNNER_STEP_HOOK: Optional[RunnerStepHook] = None
+
+
+def register_runner_step_hook(hook: Optional[RunnerStepHook]) -> None:
+    """Register or clear the process-wide runner step hook."""
+    global _RUNNER_STEP_HOOK
+    _RUNNER_STEP_HOOK = hook
+
+
+def get_runner_step_hook() -> Optional[RunnerStepHook]:
+    """Return the currently registered runner step hook, or None."""
+    return _RUNNER_STEP_HOOK
+
+
+def extract_numeric_step_metrics(*sources: Any) -> dict[str, float]:
+    """Extract scalar float metrics from nested step metric dicts or lists."""
+    merged: dict[str, float] = {}
+
+    def _visit(obj: Any) -> None:
+        if isinstance(obj, dict):
+            for key, value in obj.items():
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    merged[str(key)] = float(value)
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                _visit(item)
+
+    for source in sources:
+        _visit(source)
+    return merged

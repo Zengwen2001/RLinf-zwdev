@@ -14,6 +14,7 @@
 
 import asyncio
 import collections
+import concurrent.futures
 import ctypes
 import functools
 import inspect
@@ -26,6 +27,7 @@ import time
 import traceback
 import uuid
 import warnings
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
@@ -88,11 +90,23 @@ class WorkerCMDResponse:
     error: Optional[str] = None
 
 
+_MAIN_THREAD_CALL_STATE = threading.local()
+_SAFEPOINT_SKIP_METHODS = frozenset(
+    {
+        "__init__",
+        "run_pending_main_thread_tasks",
+        "submit_main_thread_task",
+        "bind_host_engine",
+        "get_host_engine",
+    }
+)
+
+
 class WorkerMeta(type):
-    """Metaclass to capture failures in worker classes."""
+    """Metaclass to capture failures and run main-thread safe-point tasks."""
 
     def __new__(cls, name: str, bases: tuple[type], attrs: dict[str, Any]):
-        """Wrap the function to catch SystemExit exceptions."""
+        """Wrap public worker methods to catch SystemExit and service safe points."""
         for attr_name, attr_value in attrs.items():
             if callable(attr_value):
                 attrs[attr_name] = cls._catch_failure_for_cls_func(
@@ -102,7 +116,7 @@ class WorkerMeta(type):
 
     @classmethod
     def _catch_failure_for_cls_func(cls, cls_name, func_name: str, func: Callable):
-        """Wrap a try...except SystemExit block around the class function calls."""
+        """Wrap a try...except SystemExit block and main-thread safe-point hook."""
         # Get all callable methods of the WorkerGroup class and the Worker class
         if func_name.startswith("_") and func_name != "__init__":
             return func
@@ -114,9 +128,25 @@ class WorkerMeta(type):
                 cls._catch_failure_for_cls_func(cls_name, func_name, func.__func__)
             )
 
+        check_safepoint = func_name not in _SAFEPOINT_SKIP_METHODS
+
         def func_wrapper(func: Callable):
             @functools.wraps(func)
             def sync_func(*args, **kwargs):
+                worker = (
+                    args[0]
+                    if check_safepoint and args and isinstance(args[0], Worker)
+                    else None
+                )
+                on_main = (
+                    worker is not None
+                    and worker._main_thread_ident == threading.get_ident()
+                )
+                prev_depth = _MAIN_THREAD_CALL_STATE.__dict__.get("depth", 0)
+                if on_main and prev_depth == 0 and worker._main_thread_tasks:
+                    worker.run_pending_main_thread_tasks()
+                if on_main:
+                    _MAIN_THREAD_CALL_STATE.depth = prev_depth + 1
                 try:
                     return func(*args, **kwargs)
                 except SystemExit:
@@ -124,9 +154,32 @@ class WorkerMeta(type):
                     raise RuntimeError(
                         f"SystemExit caught in {cls_name}'s function {func.__name__}, traceback is below: {traceback.format_exc()}"
                     )
+                finally:
+                    if on_main:
+                        _MAIN_THREAD_CALL_STATE.depth = prev_depth
+                        if prev_depth == 0 and worker._main_thread_tasks:
+                            worker.run_pending_main_thread_tasks()
 
             @functools.wraps(func)
             async def async_func(*args, **kwargs):
+                worker = (
+                    args[0]
+                    if check_safepoint and args and isinstance(args[0], Worker)
+                    else None
+                )
+                cur_ident = threading.get_ident()
+                if worker is not None and (
+                    worker._cmd_dispatcher_thread is None
+                    or cur_ident != worker._cmd_dispatcher_thread.ident
+                ):
+                    worker._main_thread_event_loop = asyncio.get_running_loop()
+                    worker._main_thread_ident = cur_ident
+                on_main = worker is not None and worker._main_thread_ident == cur_ident
+                prev_depth = _MAIN_THREAD_CALL_STATE.__dict__.get("depth", 0)
+                if on_main and prev_depth == 0 and worker._main_thread_tasks:
+                    worker.run_pending_main_thread_tasks()
+                if on_main:
+                    _MAIN_THREAD_CALL_STATE.depth = prev_depth + 1
                 try:
                     return await func(*args, **kwargs)
                 except SystemExit:
@@ -134,6 +187,11 @@ class WorkerMeta(type):
                     raise RuntimeError(
                         f"SystemExit caught in {cls_name}'s function {func.__name__}, traceback is below: {traceback.format_exc()}"
                     )
+                finally:
+                    if on_main:
+                        _MAIN_THREAD_CALL_STATE.depth = prev_depth
+                        if prev_depth == 0 and worker._main_thread_tasks:
+                            worker.run_pending_main_thread_tasks()
 
             if inspect.iscoroutinefunction(func):
                 return async_func
@@ -366,6 +424,13 @@ class Worker(metaclass=WorkerMeta):
     accelerator_type = AcceleratorUtil.get_accelerator_type()
     torch_platform = AcceleratorUtil.get_torch_platform(accelerator_type)
     torch_device_type = AcceleratorUtil.get_device_type(accelerator_type)
+    _main_thread_tasks: Optional[
+        "collections.deque[tuple[Callable[[], Any], concurrent.futures.Future]]"
+    ] = None
+    _main_thread_event_loop: Optional[asyncio.AbstractEventLoop] = None
+    _main_thread_ident: Optional[int] = None
+    _host_engine_ref: Optional[weakref.ReferenceType[Any]] = None
+    _cmd_dispatcher_thread: Optional[threading.Thread] = None
 
     def __new__(cls, *args, **kwargs):
         """Create a new instance of the Worker class."""
@@ -548,6 +613,15 @@ class Worker(metaclass=WorkerMeta):
 
         # Records handled (peer, incarnation) pairs so duplicate death notifications are no-ops.
         self._handled_dead_unique_ids: dict[WorkerAddress, set[str]] = {}
+
+        # Main-thread safe-point task queue and optional host engine binding
+        self._main_thread_tasks = collections.deque()
+        self._main_thread_ident = threading.get_ident()
+        try:
+            self._main_thread_event_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._main_thread_event_loop = None
+        self._host_engine_ref = None
 
         # Worker Command Dispatcher
         self._cmd_manager: "CommandManager" = None
@@ -2160,6 +2234,91 @@ class Worker(metaclass=WorkerMeta):
                 self.log_error(
                     f"Worker command dispatcher failed to send response:\n{traceback.format_exc()}"
                 )
+
+    def bind_host_engine(self, host: Any) -> None:
+        """Bind a weak reference to the host engine owning this worker.
+
+        Args:
+            host (Any): Host engine instance (for example an SGLang Scheduler
+                or vLLM worker), or None to clear the binding.
+        """
+        self._host_engine_ref = weakref.ref(host) if host is not None else None
+
+    def get_host_engine(self) -> Optional[Any]:
+        """Return the bound host engine instance, or None if unset or collected."""
+        if self._host_engine_ref is None:
+            return None
+        return self._host_engine_ref()
+
+    def run_pending_main_thread_tasks(self) -> int:
+        """Drain queued main-thread safe-point tasks in FIFO order.
+
+        Returns:
+            int: Number of queued tasks executed on this call.
+        """
+        tasks = self._main_thread_tasks
+        if tasks is None:
+            return 0
+        executed = 0
+        while tasks:
+            try:
+                fn, future = tasks.popleft()
+            except IndexError:
+                break
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                result = fn()
+            except BaseException as exc:
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
+            executed += 1
+        return executed
+
+    def submit_main_thread_task(
+        self,
+        fn: Callable[[], Any],
+        timeout_s: float = 30.0,
+    ) -> Any:
+        """Schedule ``fn`` to run at a main-thread safe point and wait for its result.
+
+        Args:
+            fn (Callable[[], Any]): Zero-argument callable executed on the worker
+                main thread.
+            timeout_s (float): Maximum seconds to wait for execution to finish.
+
+        Returns:
+            Any: Return value produced by ``fn``.
+        """
+        if self._main_thread_ident is not None and (
+            threading.get_ident() == self._main_thread_ident
+        ):
+            return fn()
+        if self._main_thread_tasks is None:
+            self._main_thread_tasks = collections.deque()
+
+        future: concurrent.futures.Future = concurrent.futures.Future()
+        self._main_thread_tasks.append((fn, future))
+
+        loop = self._main_thread_event_loop
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(self.run_pending_main_thread_tasks)
+        elif (
+            self._is_ray_actor
+            and self._worker_info is not None
+            and self._worker_info.actor_name
+        ):
+            try:
+                actor_handle = ray.get_actor(
+                    self._worker_info.actor_name,
+                    namespace=Cluster.NAMESPACE,
+                )
+                actor_handle.run_pending_main_thread_tasks.remote()
+            except Exception:
+                pass
+
+        return future.result(timeout=timeout_s)
 
     def _start_cmd_dispatcher(self):
         """Start the background dispatcher thread serving worker commands."""

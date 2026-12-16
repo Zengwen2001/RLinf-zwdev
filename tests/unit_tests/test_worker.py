@@ -2864,3 +2864,159 @@ def test_ascend_lazy_rotary_patch_defers_transformers_import(monkeypatch, tmp_pa
             if name == "transformers" or name.startswith("transformers."):
                 sys.modules.pop(name, None)
         sys.modules.update(saved_modules)
+
+
+def test_worker_host_engine_weakref_and_local_main_thread_task():
+    """Verify Seam 2 weak host binding and main-thread safe-point task draining."""
+    import gc
+
+    class _DummyEngine:
+        pass
+
+    class _LocalTaskWorker(Worker):
+        def __init__(self) -> None:
+            self._main_thread_tasks = collections.deque()
+            self._main_thread_ident = threading.get_ident()
+            self._main_thread_event_loop = None
+            self._host_engine_ref = None
+            self._cmd_dispatcher_thread = None
+            self._is_ray_actor = False
+            self._worker_info = None
+            self.calls: list[str] = []
+
+        def work(self) -> str:
+            self.calls.append("work")
+            return "ok"
+
+    worker = _LocalTaskWorker()
+    engine = _DummyEngine()
+    worker.bind_host_engine(engine)
+    assert worker.get_host_engine() is engine
+    del engine
+    gc.collect()
+    assert worker.get_host_engine() is None
+
+    assert worker.submit_main_thread_task(lambda: 42) == 42
+
+    task_thread_ids: list[int] = []
+    result_holder: list[int] = []
+
+    def _bg_submit() -> None:
+        val = worker.submit_main_thread_task(
+            lambda: task_thread_ids.append(threading.get_ident()) or 99,
+            timeout_s=5.0,
+        )
+        result_holder.append(val)
+
+    bg = threading.Thread(target=_bg_submit, daemon=True)
+    bg.start()
+    deadline = time.monotonic() + 2.0
+    while not worker._main_thread_tasks and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert worker.work() == "ok"
+    bg.join(timeout=5.0)
+    assert result_holder == [99]
+    assert task_thread_ids == [threading.get_ident()]
+
+
+class _SyncSafepointRayWorker(Worker):
+    """Sync Ray worker used to verify background-to-main-thread dispatch."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.init_thread_ident = threading.get_ident()
+
+    def get_init_thread_ident(self) -> int:
+        return self.init_thread_ident
+
+    def run_on_main_via_cmd(self) -> tuple[int, int]:
+        caller_tid = threading.get_ident()
+        exec_tid = self.submit_main_thread_task(threading.get_ident, timeout_s=10.0)
+        return caller_tid, exec_tid
+
+
+class _AsyncSafepointRayWorker(Worker):
+    """Async Ray worker used to verify asyncio call_soon_threadsafe wakeup."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.loop_thread_ident = threading.get_ident()
+
+    async def ping(self) -> int:
+        self.loop_thread_ident = threading.get_ident()
+        return self.loop_thread_ident
+
+    def run_on_main_via_cmd(self) -> tuple[int, int]:
+        caller_tid = threading.get_ident()
+        exec_tid = self.submit_main_thread_task(threading.get_ident, timeout_s=10.0)
+        return caller_tid, exec_tid
+
+
+@pytest.mark.placement
+def test_worker_main_thread_task_sync_and_async_ray(monkeypatch):
+    """Verify _cmd_dispatcher_thread submits safely onto sync & async Ray actor threads."""
+    from ray.cluster_utils import Cluster as RayTestCluster
+
+    ray_cluster = RayTestCluster(
+        initialize_head=True,
+        head_node_args={
+            "num_cpus": 4,
+            "num_gpus": 0,
+            "include_dashboard": False,
+        },
+    )
+    prev_ns = Cluster.NAMESPACE
+    had_inst = hasattr(Cluster, "_instance")
+    prev_inst = getattr(Cluster, "_instance", None)
+    try:
+        monkeypatch.setenv("RAY_ADDRESS", ray_cluster.address)
+        Cluster.NAMESPACE = f"RLinf_safepoint_{uuid.uuid4().hex[:6]}"
+        if hasattr(Cluster, "_instance"):
+            delattr(Cluster, "_instance")
+        cluster = Cluster(num_nodes=1)
+        placement = NodePlacementStrategy([0])
+
+        sync_group = _SyncSafepointRayWorker.create_group().launch(
+            cluster=cluster,
+            name="sync_safepoint_grp",
+            placement_strategy=placement,
+        )
+        init_tid = sync_group.get_init_thread_ident().wait()[0]
+        sync_addr = WorkerAddress("sync_safepoint_grp", 0)
+        resps = Worker.dispatch_worker_cmd(
+            function_name="run_on_main_via_cmd",
+            worker_addresses=[sync_addr],
+            no_return=False,
+            wait_timeout_s=15.0,
+        )
+        assert len(resps) == 1 and resps[0].success, resps
+        caller_tid, exec_tid = resps[0].result
+        assert caller_tid != exec_tid
+        assert exec_tid == init_tid
+
+        async_group = _AsyncSafepointRayWorker.create_group().launch(
+            cluster=cluster,
+            name="async_safepoint_grp",
+            placement_strategy=placement,
+        )
+        loop_tid = async_group.ping().wait()[0]
+        async_addr = WorkerAddress("async_safepoint_grp", 0)
+        resps2 = Worker.dispatch_worker_cmd(
+            function_name="run_on_main_via_cmd",
+            worker_addresses=[async_addr],
+            no_return=False,
+            wait_timeout_s=15.0,
+        )
+        assert len(resps2) == 1 and resps2[0].success, resps2
+        caller_tid2, exec_tid2 = resps2[0].result
+        assert caller_tid2 != exec_tid2
+        assert exec_tid2 == loop_tid
+    finally:
+        if ray.is_initialized():
+            ray.shutdown()
+        if had_inst:
+            Cluster._instance = prev_inst
+        elif hasattr(Cluster, "_instance"):
+            delattr(Cluster, "_instance")
+        Cluster.NAMESPACE = prev_ns
+        ray_cluster.shutdown()

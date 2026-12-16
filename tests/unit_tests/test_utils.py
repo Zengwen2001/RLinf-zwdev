@@ -5706,3 +5706,81 @@ def test_validate_score_centering_cfg(monkeypatch):
                 ValueError, match="SearchR1 requires rollout.return_logprobs"
             ):
                 cfg_mod.validate_searchr1_cfg(_make_searchr1_cfg(**bad_kwargs))
+
+
+def test_runner_step_hook_registry_and_repeat_loop():
+    """Verify Seam 1 RunnerStepHook registration, REPEAT_STEP, and STOP semantics."""
+    from rlinf.utils.runner_utils import (
+        StepAction,
+        StepContext,
+        extract_numeric_step_metrics,
+        get_runner_step_hook,
+        register_runner_step_hook,
+    )
+
+    assert get_runner_step_hook() is None
+
+    events: list[tuple[str, int]] = []
+
+    class _TestHook:
+        def __init__(self) -> None:
+            self.repeats_left = 2
+
+        def before_step(self, ctx: StepContext) -> None:
+            events.append(("before", ctx.global_step))
+
+        def after_step(self, ctx: StepContext) -> StepAction:
+            events.append(("after", ctx.global_step))
+            if ctx.global_step == 0 and self.repeats_left > 0:
+                self.repeats_left -= 1
+                return StepAction.REPEAT_STEP
+            if ctx.global_step == 1:
+                return StepAction.STOP
+            return StepAction.CONTINUE
+
+    hook = _TestHook()
+    register_runner_step_hook(hook)
+    try:
+        assert get_runner_step_hook() is hook
+        global_step = 0
+        executed_batches: list[int] = []
+        for batch in [10, 20, 30]:
+            while True:
+                ctx = StepContext(
+                    runner=None,
+                    global_step=global_step,
+                    batch=batch,
+                    metrics=extract_numeric_step_metrics(
+                        {"loss": 0.5, "flag": True}, [{"grad_norm": 1.25}]
+                    ),
+                    step_time_s=0.01,
+                    supports_repeat=True,
+                )
+                assert ctx.metrics == {"loss": 0.5, "grad_norm": 1.25}
+                hook.before_step(ctx)
+                executed_batches.append(batch)
+                action = hook.after_step(ctx)
+                if action == StepAction.REPEAT_STEP:
+                    continue
+                if action == StepAction.STOP:
+                    break
+                global_step += 1
+                break
+            if action == StepAction.STOP:
+                break
+
+        assert executed_batches == [10, 10, 10, 20]
+        assert global_step == 1
+        assert events == [
+            ("before", 0),
+            ("after", 0),
+            ("before", 0),
+            ("after", 0),
+            ("before", 0),
+            ("after", 0),
+            ("before", 1),
+            ("after", 1),
+        ]
+    finally:
+        register_runner_step_hook(None)
+        assert get_runner_step_hook() is None

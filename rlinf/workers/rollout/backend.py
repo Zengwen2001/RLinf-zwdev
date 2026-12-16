@@ -42,6 +42,15 @@ from rlinf.workers.rollout.utils import RolloutEngineStats
 
 
 @dataclass
+class BackendResetCapabilities:
+    """Optional in-place reset capabilities advertised by a rollout backend."""
+
+    can_clear_kv_cache: bool = False
+    can_recapture_cuda_graph: bool = False
+    supports_dummy_weight_boot: bool = False
+
+
+@dataclass
 class RlinfContext:
     """Runtime context a backend needs to join the RLinf communication mesh.
 
@@ -145,3 +154,21 @@ class RolloutBackend(ABC):
     async def async_shutdown(self) -> None:
         """Asynchronously tear the backend down inside a running event loop."""
         self.shutdown()
+
+    def get_reset_capabilities(self) -> BackendResetCapabilities:
+        """Declare optional in-place reset capabilities supported by this backend."""
+        return BackendResetCapabilities()
+
+    async def reset_runtime_state(
+        self,
+        *,
+        clear_kv_cache: bool = True,
+        recapture_cuda_graph: bool = False,
+    ) -> bool:
+        """Reset runtime KV cache or recapture CUDA graphs while keeping weights."""
+        del clear_kv_cache, recapture_cuda_graph
+        return False
+
+    async def drain_rlinf_main_thread_tasks(self) -> int:
+        """Drain queued main-thread tasks on backend worker subprocesses."""
+        return 0

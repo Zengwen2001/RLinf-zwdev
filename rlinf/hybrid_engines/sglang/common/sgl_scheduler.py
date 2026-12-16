@@ -541,6 +541,33 @@ class Scheduler(_Scheduler):
                 f"waiting={len(self.waiting_queue)}"
             )
 
+    def drain_rlinf_main_thread_tasks(self) -> int:
+        """Synchronize device work and drain pending RLinf safe-point tasks."""
+        Worker.torch_platform.synchronize()
+        return self._rlinf_worker.run_pending_main_thread_tasks()
+
+    def reset_rlinf_runtime_state(
+        self,
+        clear_kv_cache: bool = True,
+        recapture_cuda_graph: bool = False,
+    ) -> bool:
+        """Reset KV cache and optionally recapture CUDA graphs in place."""
+        Worker.torch_platform.synchronize()
+        if clear_kv_cache and not self.offloaded_tags.get("kv_cache", False):
+            self.flush_cache()
+        if (
+            recapture_cuda_graph
+            and not self.server_args.disable_cuda_graph
+            and not self.offloaded_tags.get("cuda_graph", False)
+        ):
+            self.release_memory_occupation(
+                ReleaseMemoryOccupationReqInput(tags=["cuda_graph"])
+            )
+            self.resume_memory_occupation(
+                ResumeMemoryOccupationReqInput(tags=["cuda_graph"])
+            )
+        return True
+
     def run_task_method(self, obj: TaskMethodInput):
         """Invoke a scheduler method and wait for an async RLinf handle if requested."""
         args, kwargs = obj.unpacked_args()
@@ -581,6 +608,7 @@ class Scheduler(_Scheduler):
         self._rlinf_worker = Worker(
             parent_address=parent_address, world_size=tp_size, rank=tp_rank
         )
+        self._rlinf_worker.bind_host_engine(self)
         # Explicit rather than get_parent_rank(): the parent is the entry
         # process, whose rank differs from the instance id once an instance
         # spans nodes. Both values are logged.

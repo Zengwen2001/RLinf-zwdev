@@ -27,7 +27,11 @@ import aiohttp
 from omegaconf import DictConfig, OmegaConf
 
 from rlinf.utils.http_client import InferenceHTTPClient
-from rlinf.workers.rollout.backend import RlinfContext, RolloutBackend
+from rlinf.workers.rollout.backend import (
+    BackendResetCapabilities,
+    RlinfContext,
+    RolloutBackend,
+)
 from rlinf.workers.rollout.sglang.process import SGLangServerProcess
 from rlinf.workers.rollout.utils import RolloutEngineStats
 
@@ -147,6 +151,36 @@ class SGLangEngineBackend(RolloutBackend):
             _io_struct().TaskMethodInput(method_name="get_scheduler_running_state")
         )
         return RolloutEngineStats(**state)
+
+    def get_reset_capabilities(self) -> BackendResetCapabilities:
+        return BackendResetCapabilities(
+            can_clear_kv_cache=True,
+            can_recapture_cuda_graph=True,
+            supports_dummy_weight_boot=True,
+        )
+
+    async def reset_runtime_state(
+        self,
+        *,
+        clear_kv_cache: bool = True,
+        recapture_cuda_graph: bool = False,
+    ) -> bool:
+        result = await self.engine.tokenizer_manager.run_task_method(
+            _io_struct().TaskMethodInput(
+                method_name="reset_rlinf_runtime_state",
+                kwargs={
+                    "clear_kv_cache": clear_kv_cache,
+                    "recapture_cuda_graph": recapture_cuda_graph,
+                },
+            )
+        )
+        return bool(result)
+
+    async def drain_rlinf_main_thread_tasks(self) -> int:
+        executed = await self.engine.tokenizer_manager.run_task_method(
+            _io_struct().TaskMethodInput(method_name="drain_rlinf_main_thread_tasks")
+        )
+        return int(executed or 0)
 
     def shutdown(self) -> None:
         engine = self._engine
@@ -448,6 +482,36 @@ class SGLangServerBackend(RolloutBackend):
             _io_struct().TaskMethodInput(method_name="get_scheduler_running_state")
         )
         return RolloutEngineStats(**state)
+
+    def get_reset_capabilities(self) -> BackendResetCapabilities:
+        return BackendResetCapabilities(
+            can_clear_kv_cache=True,
+            can_recapture_cuda_graph=True,
+            supports_dummy_weight_boot=True,
+        )
+
+    async def reset_runtime_state(
+        self,
+        *,
+        clear_kv_cache: bool = True,
+        recapture_cuda_graph: bool = False,
+    ) -> bool:
+        result = await self.http_client.async_run_task_method(
+            _io_struct().TaskMethodInput(
+                method_name="reset_rlinf_runtime_state",
+                kwargs={
+                    "clear_kv_cache": clear_kv_cache,
+                    "recapture_cuda_graph": recapture_cuda_graph,
+                },
+            )
+        )
+        return bool(result)
+
+    async def drain_rlinf_main_thread_tasks(self) -> int:
+        executed = await self.http_client.async_run_task_method(
+            _io_struct().TaskMethodInput(method_name="drain_rlinf_main_thread_tasks")
+        )
+        return int(executed or 0)
 
     async def async_shutdown(self) -> None:
         """Close the HTTP session cleanly and terminate the server subprocess."""

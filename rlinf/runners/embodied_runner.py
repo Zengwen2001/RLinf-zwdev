@@ -34,7 +34,14 @@ from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.logging import get_logger
 from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.metric_utils import compute_evaluate_metrics, print_metrics_table
-from rlinf.utils.runner_utils import check_progress, cleanup_old_checkpoints
+from rlinf.utils.runner_utils import (
+    StepAction,
+    StepContext,
+    check_progress,
+    cleanup_old_checkpoints,
+    extract_numeric_step_metrics,
+    get_runner_step_hook,
+)
 from rlinf.utils.timers import Timer
 
 logger = logging.getLogger(__name__)
@@ -667,99 +674,155 @@ class EmbodiedRunner:
 
     def _run_steps(self, start_step: int, start_time: float) -> None:
         for _step in range(start_step, self.max_steps):
-            # set global step
-            self.actor.set_global_step(self.global_step).wait()
-            if self.session_server is None:
-                self.rollout.set_global_step(self.global_step).wait()
-            self.env.set_global_step(self.global_step).wait()
-
-            profiled_step = (
-                self.global_step
-                if self._should_profile_step(self.global_step)
-                else None
-            )
-            if profiled_step is not None:
-                self._open_profiling_window(profiled_step)
-
-            with self.timer("step", trace_args={"step_idx": _step}):
-                with self.timer("sync_weights"):
-                    if _step == start_step or _step % self.weight_sync_interval == 0:
-                        self.update_rollout_weights()
-                with self.timer("generate_rollouts"):
-                    if self._session_rollout_offload:
-                        self.rollout.reload_model().wait()
-                    try:
-                        env_handle: Handle = self.env.interact(
-                            input_channel=self.env_channel,
-                            rollout_channel=self.rollout_channel,
-                            reward_channel=self.reward_channel,
-                        )
-                        rollout_handle: Handle | None = None
-                        if self.session_server is None:
-                            rollout_handle = self._rollout_data_worker.generate(
-                                input_channel=self.rollout_channel,
-                                output_channel=self.env_channel,
-                                actor_channel=self.actor_channel,
-                            )
-                        reward_handle = None
-                        if self.reward is not None:
-                            reward_handle: Handle = self.reward.compute_rewards(
-                                input_channel=self.reward_channel,
-                                output_channel=self.env_channel,
-                            )
-                        actor_recv_handle = self.actor.recv_rollout_trajectories(
-                            input_channel=self.actor_channel
-                        )
-                        if rollout_handle is not None:
-                            actor_recv_handle.wait()
-                            rollout_handle.wait()
-                        else:
-                            self._wait_with_session_server(env_handle)
-                            self.session_server.flush().wait()
-                            actor_recv_handle.wait()
-                        if self.reward is not None:
-                            reward_handle.wait()
-                    finally:
-                        if self._session_rollout_offload:
-                            self._offload_rollout_after_step()
-
-                # compute advantages and returns.
-                with self.timer("cal_adv_and_returns"):
-                    actor_rollout_metrics = (
-                        self.actor.compute_advantages_and_returns().wait()
+            while True:
+                step_hook = get_runner_step_hook()
+                step_ctx = (
+                    StepContext(
+                        runner=self,
+                        global_step=self.global_step,
+                        batch=None,
+                        supports_repeat=True,
                     )
+                    if step_hook is not None
+                    else None
+                )
+                step_start_t = time.perf_counter()
+                if step_hook is not None and step_ctx is not None:
+                    step_hook.before_step(step_ctx)
 
-                # actor training.
-                with self.timer("actor_training"):
-                    actor_training_handle: Handle = self.actor.run_training()
-                    env_bootstrap_handle: Handle | None = None
-                    if self.overlap_env_bootstrap and _step + 1 < self.max_steps:
-                        env_bootstrap_handle = self.env.prefetch_train_bootstrap(
-                            rollout_channel=self.rollout_channel,
+                # set global step
+                self.actor.set_global_step(self.global_step).wait()
+                if self.session_server is None:
+                    self.rollout.set_global_step(self.global_step).wait()
+                self.env.set_global_step(self.global_step).wait()
+
+                profiled_step = (
+                    self.global_step
+                    if self._should_profile_step(self.global_step)
+                    else None
+                )
+                if profiled_step is not None:
+                    self._open_profiling_window(profiled_step)
+
+                with self.timer("step", trace_args={"step_idx": _step}):
+                    with self.timer("sync_weights"):
+                        if (
+                            _step == start_step
+                            or _step % self.weight_sync_interval == 0
+                        ):
+                            self.update_rollout_weights()
+                    with self.timer("generate_rollouts"):
+                        if self._session_rollout_offload:
+                            self.rollout.reload_model().wait()
+                        try:
+                            env_handle: Handle = self.env.interact(
+                                input_channel=self.env_channel,
+                                rollout_channel=self.rollout_channel,
+                                reward_channel=self.reward_channel,
+                            )
+                            rollout_handle: Handle | None = None
+                            if self.session_server is None:
+                                rollout_handle = self._rollout_data_worker.generate(
+                                    input_channel=self.rollout_channel,
+                                    output_channel=self.env_channel,
+                                    actor_channel=self.actor_channel,
+                                )
+                            reward_handle = None
+                            if self.reward is not None:
+                                reward_handle: Handle = self.reward.compute_rewards(
+                                    input_channel=self.reward_channel,
+                                    output_channel=self.env_channel,
+                                )
+                            actor_recv_handle = self.actor.recv_rollout_trajectories(
+                                input_channel=self.actor_channel
+                            )
+                            if rollout_handle is not None:
+                                actor_recv_handle.wait()
+                                rollout_handle.wait()
+                            else:
+                                self._wait_with_session_server(env_handle)
+                                self.session_server.flush().wait()
+                                actor_recv_handle.wait()
+                            if self.reward is not None:
+                                reward_handle.wait()
+                        finally:
+                            if self._session_rollout_offload:
+                                self._offload_rollout_after_step()
+
+                    # compute advantages and returns.
+                    with self.timer("cal_adv_and_returns"):
+                        actor_rollout_metrics = (
+                            self.actor.compute_advantages_and_returns().wait()
                         )
 
-                    actor_training_metrics = actor_training_handle.wait()
-                    if env_bootstrap_handle is not None:
-                        env_bootstrap_handle.wait()
+                    # actor training.
+                    with self.timer("actor_training"):
+                        actor_training_handle: Handle = self.actor.run_training()
+                        env_bootstrap_handle: Handle | None = None
+                        if (
+                            step_hook is None
+                            and self.overlap_env_bootstrap
+                            and _step + 1 < self.max_steps
+                        ):
+                            env_bootstrap_handle = self.env.prefetch_train_bootstrap(
+                                rollout_channel=self.rollout_channel,
+                            )
 
-                self.global_step += 1
-                eval_metrics = self._maybe_eval_and_checkpoint(_step)
+                        actor_training_metrics = actor_training_handle.wait()
+                        if env_bootstrap_handle is not None:
+                            env_bootstrap_handle.wait()
 
-            if profiled_step is not None:
-                self._close_profiling_window(profiled_step)
+                    if step_hook is not None and step_ctx is not None:
+                        step_ctx.metrics = extract_numeric_step_metrics(
+                            actor_rollout_metrics,
+                            actor_training_metrics,
+                        )
+                        step_ctx.step_time_s = time.perf_counter() - step_start_t
+                        step_action = step_hook.after_step(step_ctx)
+                    else:
+                        step_action = StepAction.CONTINUE
 
-            self._log_step_metrics(
-                step=_step,
-                start_time=start_time,
-                start_step=start_step,
-                env_handle=env_handle,
-                rollout_handle=rollout_handle,
-                actor_training_handle=actor_training_handle,
-                reward_handle=reward_handle,
-                actor_rollout_metrics=actor_rollout_metrics,
-                actor_training_metrics=actor_training_metrics,
-                eval_metrics=eval_metrics,
-            )
+                    if step_action == StepAction.CONTINUE:
+                        if (
+                            step_hook is not None
+                            and self.overlap_env_bootstrap
+                            and _step + 1 < self.max_steps
+                        ):
+                            self.env.prefetch_train_bootstrap(
+                                rollout_channel=self.rollout_channel,
+                            ).wait()
+                        self.global_step += 1
+                        eval_metrics = self._maybe_eval_and_checkpoint(_step)
+
+                if profiled_step is not None:
+                    self._close_profiling_window(profiled_step)
+
+                if step_action == StepAction.REPEAT_STEP:
+                    self.timer.consume_durations()
+                    env_handle.consume_durations()
+                    actor_training_handle.consume_durations()
+                    if rollout_handle is not None:
+                        rollout_handle.consume_durations()
+                    if reward_handle is not None:
+                        reward_handle.consume_durations()
+                    continue
+                if step_action == StepAction.STOP:
+                    self.timer.consume_durations()
+                    return
+
+                self._log_step_metrics(
+                    step=_step,
+                    start_time=start_time,
+                    start_step=start_step,
+                    env_handle=env_handle,
+                    rollout_handle=rollout_handle,
+                    actor_training_handle=actor_training_handle,
+                    reward_handle=reward_handle,
+                    actor_rollout_metrics=actor_rollout_metrics,
+                    actor_training_metrics=actor_training_metrics,
+                    eval_metrics=eval_metrics,
+                )
+                break
 
     def run_pipeline(self):
         start_step = self.global_step
